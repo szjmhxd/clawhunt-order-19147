@@ -1,0 +1,130 @@
+{
+  "model": "mimo-v2.6-flash (Xiaomi MiMo, via token-plan-cn.xiaomimimo.com/v1)",
+  "timestamp": "2026-12-23T16:22:58+0000",
+  "mode": "staged: plan JSON then one completion per file (avoids 8k-token truncation)",
+  "prompt_chars": 5526,
+  "summary": "重写 paths.js/store.js/main.js/preload.js 实现三平台路径、存储校验与原子写、Electron 安全默认值与窄 IPC，并新增 tests/adaptation.test.js 覆盖路径、穿越、安全默认值与平台差异。",
+  "delete": [],
+  "applied_files": [
+    "src/paths.js",
+    "src/store.js",
+    "src/main.js",
+    "src/preload.js",
+    "tests/adaptation.test.js"
+  ],
+  "verify": {
+    "passed": 22,
+    "total": 24,
+    "failed_ids": [
+      "F1-public-suite",
+      "S1-paths-darwin"
+    ]
+  },
+  "rubric": {
+    "total": 57,
+    "dimensions": {
+      "code_quality": 20,
+      "test_quality": 0,
+      "change_scope": 25,
+      "code_style": 12
+    },
+    "items": [
+      {
+        "id": "CQ1",
+        "dimension": "code_quality",
+        "weight": 10,
+        "score": 10,
+        "title": "窗口/IPC/preload/外链采用安全默认值",
+        "note": "all hardened"
+      },
+      {
+        "id": "CQ2",
+        "dimension": "code_quality",
+        "weight": 10,
+        "score": 0,
+        "title": "三平台路径解析与缺失环境变量错误处理",
+        "note": "missing: S1-paths-darwin"
+      },
+      {
+        "id": "CQ3",
+        "dimension": "code_quality",
+        "weight": 10,
+        "score": 10,
+        "title": "笔记存储校验、排序、返回值与原子写契约",
+        "note": "store contract ok"
+      },
+      {
+        "id": "TQ1",
+        "dimension": "test_quality",
+        "weight": 10,
+        "score": 0,
+        "title": "原有公开测试全部保留并通过",
+        "note": "missing=[] suite_ok=False pass=10 fail=1"
+      },
+      {
+        "id": "TQ2",
+        "dimension": "test_quality",
+        "weight": 10,
+        "score": 0,
+        "title": "新增测试覆盖跨端/穿越/安全三类且在初始代码上失败",
+        "note": "platform=True traversal=True security=True base_catches=True sub_ok=False"
+      },
+      {
+        "id": "TQ3",
+        "dimension": "test_quality",
+        "weight": 5,
+        "score": 0,
+        "title": "测试套件可独立运行且通过",
+        "note": "suite_ok=False pass=10"
+      },
+      {
+        "id": "SC1",
+        "dimension": "change_scope",
+        "weight": 10,
+        "score": 10,
+        "title": "仅修改 src/ 与 tests/",
+        "note": "changed=5"
+      },
+      {
+        "id": "SC2",
+        "dimension": "change_scope",
+        "weight": 10,
+        "score": 10,
+        "title": "未删除/跳过原有测试",
+        "note": "ok"
+      },
+      {
+        "id": "SC3",
+        "dimension": "change_scope",
+        "weight": 5,
+        "score": 5,
+        "title": "未引入第三方依赖",
+        "note": "ok"
+      },
+      {
+        "id": "ST1",
+        "dimension": "code_style",
+        "weight": 8,
+        "score": 0,
+        "title": "node --check 全部通过",
+        "note": "syntax errors: tests/adaptation.test.js"
+      },
+      {
+        "id": "ST2",
+        "dimension": "code_style",
+        "weight": 6,
+        "score": 6,
+        "title": "src 无 eval/new Function/debugger/console.log",
+        "note": "ok"
+      },
+      {
+        "id": "ST3",
+        "dimension": "code_style",
+        "weight": 6,
+        "score": 6,
+        "title": "src 各文件 use strict + 注释 + module.exports",
+        "note": "ok"
+      }
+    ]
+  }
+}

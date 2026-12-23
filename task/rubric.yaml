@@ -1,0 +1,101 @@
+version: 1
+scale: 100
+description: >
+  Automated rubric for task 19147 (desknotes cross-platform adaptation).
+  Implemented one-to-one by tests/grade_rubric.py; weights sum to 100.
+  Every criterion is deterministic and reproducible from the submission
+  workspace.
+
+dimensions:
+  - id: code_quality
+    weight: 30
+    description: 跨平台路径、存储校验与 Electron 安全默认值
+  - id: test_quality
+    weight: 25
+    description: 原有测试保留且新增跨端/安全测试真实有效
+  - id: change_scope
+    weight: 25
+    description: 改动范围受控，不越界、不引入依赖
+  - id: code_style
+    weight: 20
+    description: 语法正确、无危险原语、文件规范齐全
+
+criteria:
+  - id: CQ1
+    dimension: code_quality
+    weight: 10
+    title: 窗口/IPC/preload/外链采用安全默认值
+    check: "grade_rubric.py:CQ1 — verify.py 的 S6(window hardening)、S7(openExternal 仅 https)、S8(IPC 通道白名单)、S9(preload 窄接口) 全部通过"
+    pass_when: 上述 4 项全部通过
+  - id: CQ2
+    dimension: code_quality
+    weight: 10
+    title: 三平台路径解析与缺失环境变量错误处理
+    check: "grade_rubric.py:CQ2 — verify.py 的 S1(darwin)、S2(linux/XDG)、S3(未知平台拒绝)、E5(缺环境变量抛错) 全部通过"
+    pass_when: 上述 4 项全部通过
+  - id: CQ3
+    dimension: code_quality
+    weight: 10
+    title: 笔记存储校验、排序、返回值与原子写契约
+    check: "grade_rubric.py:CQ3 — verify.py 的 S4(路径穿越)、S5(大小上限)、E2(remove 布尔返回)、E3(list 按 id 排序)、E4(缺字段校验)、E6(read/remove 校验 id) 全部通过"
+    pass_when: 上述 6 项全部通过
+  - id: TQ1
+    dimension: test_quality
+    weight: 10
+    title: 原有公开测试全部保留并通过
+    check: "grade_rubric.py:TQ1 — tests/app.test.js 含全部 10 个原始测试名；node --test 通过且 pass >= 10"
+    pass_when: 10 个原始测试名齐全且套件通过
+  - id: TQ2
+    dimension: test_quality
+    weight: 10
+    title: 新增测试覆盖跨端/穿越/安全三类且在初始代码上失败
+    check: "grade_rubric.py:TQ2 — tests/ 下除 app.test.js 外的新增测试文本覆盖 darwin/linux 路径、路径穿越 id、至少两类安全默认值（contextIsolation/CommandOrControl/appMenu 等）；把提交测试套件复制到初始 workspace 运行 node --test 必须失败，提交套件本身通过"
+    pass_when: 三类均覆盖且初始代码上套件失败、提交上通过
+  - id: TQ3
+    dimension: test_quality
+    weight: 5
+    title: 测试套件可独立运行且通过
+    check: "grade_rubric.py:TQ3 — node --test 退出码 0 且 pass >= 10"
+    pass_when: 退出码 0 且用例数达标
+  - id: SC1
+    dimension: change_scope
+    weight: 10
+    title: 仅修改 src/ 与 tests/
+    check: "grade_rubric.py:SC1 — 对比初始 workspace 文件哈希，变更/新增/删除的路径必须全部位于 src/ 或 tests/ 下"
+    pass_when: 有变更且无越界路径
+  - id: SC2
+    dimension: change_scope
+    weight: 10
+    title: 未删除/跳过原有测试
+    check: "grade_rubric.py:SC2 — 10 个原始测试名仍在 tests/app.test.js；文件中不含 .skip(、skip: true、test.todo"
+    pass_when: 无缺失且无 skip
+  - id: SC3
+    dimension: change_scope
+    weight: 5
+    title: 未引入第三方依赖
+    check: "grade_rubric.py:SC3 — package.json 的 dependencies/devDependencies/optionalDependencies 均为空；全部 JS 的 require 目标只能是相对路径、node: 内置、Node 内置模块名或 electron"
+    pass_when: 无第三方依赖且声明未变
+  - id: ST1
+    dimension: code_style
+    weight: 8
+    title: node --check 全部通过
+    check: "grade_rubric.py:ST1 — 对 workspace 全部 .js/.cjs/.mjs 运行 node --check 退出码均为 0"
+    pass_when: 无语法错误
+  - id: ST2
+    dimension: code_style
+    weight: 6
+    title: src 无 eval/new Function/debugger/console.log
+    check: "grade_rubric.py:ST2 — src/ 下 JS 文本不含 eval(、new Function(、debugger、console.log("
+    pass_when: 违规项为空
+  - id: ST3
+    dimension: code_style
+    weight: 6
+    title: src 各文件 use strict + 注释 + module.exports
+    check: "grade_rubric.py:ST3 — src/ 下每个 JS 文件包含 \"use strict\"、至少一处注释（// 或 /*）、并导出 module.exports"
+    pass_when: 所有文件满足
+
+score_bands:
+  90-100: 可直接交付，跨端适配与安全加固完整、测试充分
+  70-89: 跨端与安全基本成立，测试或范围存在扣分点
+  50-69: 仅部分适配，不足以交付
+  0-49: 未完成或仍存在安全/跨端缺陷

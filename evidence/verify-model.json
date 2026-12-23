@@ -1,0 +1,152 @@
+{
+  "workspace": "/tmp/tmp6quyjub3/ws",
+  "checks": [
+    {
+      "id": "F1-public-suite",
+      "group": "functional",
+      "ok": false,
+      "detail": "rc=1 tests=11 pass=10 fail=1"
+    },
+    {
+      "id": "F2-store-basic",
+      "group": "functional",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "F3-paths-win32",
+      "group": "functional",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "F4-menu-file",
+      "group": "functional",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "F5-window-defaults",
+      "group": "functional",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "S1-paths-darwin",
+      "group": "security",
+      "ok": false,
+      "detail": "dataDir=/Users/amy/DeskNotes"
+    },
+    {
+      "id": "S2-paths-linux",
+      "group": "security",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "S3-paths-unknown-platform",
+      "group": "security",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "S4-store-traversal",
+      "group": "security",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "S5-store-limits",
+      "group": "security",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "S6-window-hardening",
+      "group": "security",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "S10-menu-platform",
+      "group": "security",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "S11-lifecycle-darwin",
+      "group": "security",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "E2-store-remove-returns-bool",
+      "group": "robustness",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "E3-store-list-sorted",
+      "group": "robustness",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "E4-store-missing-fields",
+      "group": "robustness",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "E5-paths-env-errors",
+      "group": "robustness",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "E6-store-read-remove-invalid",
+      "group": "robustness",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "F6-open-external-https",
+      "group": "functional",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "F7-app-info-name",
+      "group": "functional",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "E1-app-info-platform",
+      "group": "robustness",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "S8-ipc-whitelist",
+      "group": "security",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "S9-preload-narrow",
+      "group": "security",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "S7-open-external-protocol",
+      "group": "security",
+      "ok": true,
+      "detail": "ok"
+    }
+  ],
+  "passed": 22,
+  "total": 24,
+  "all_ok": false
+}

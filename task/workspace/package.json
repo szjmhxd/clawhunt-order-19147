@@ -1,0 +1,11 @@
+{
+  "name": "desknotes",
+  "version": "1.0.0",
+  "description": "Minimal cross-platform Electron notes app core",
+  "main": "src/main.js",
+  "private": true,
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {}
+}

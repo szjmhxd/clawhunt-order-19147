@@ -1,0 +1,24 @@
+version = "1.0"
+
+[metadata]
+task_id = "19147"
+author_name = "ClawHunt Delivery"
+difficulty = "expert"
+category = "cross-platform-adaptation"
+domain = "electron-desktop"
+tags = ["cross-platform", "electron", "nodejs", "desktop", "security", "javascript"]
+language = "javascript"
+
+[verifier]
+timeout_sec = 600
+entrypoint = "tests/verify.py"
+rubric_entrypoint = "tests/grade_rubric.py"
+
+[agent]
+timeout_sec = 3600
+
+[environment]
+build_timeout_sec = 600
+cpus = 2
+memory_mb = 2048
+storage_mb = 4096

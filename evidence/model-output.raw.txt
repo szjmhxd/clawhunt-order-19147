@@ -1,0 +1,748 @@
+===== PLAN =====
+{"summary": "重写 paths.js/store.js/main.js/preload.js 实现三平台路径、存储校验与原子写、Electron 安全默认值与窄 IPC，并新增 tests/adaptation.test.js 覆盖路径、穿越、安全默认值与平台差异。", "delete": [], "files": [{"path": "src/paths.js", "action": "modify", "notes": "实现 win32/darwin/linux 的 resolveDataDir/resolveLogFile/resolveConfigFile，按平台分隔符拼接，缺环境变量与未知平台抛错。"}, {"path": "src/store.js", "action": "modify", "notes": "校验 id 匹配 ^[A-Za-z0-9_-]{1,32}$、note 字段与长度限制，list 按 id 升序、remove 返回布尔、临时文件+重命名原子写、移除 readFile。"}, {"path": "src/main.js", "action": "modify", "notes": "加固 webPreferences（contextIsolation/sandbox/nodeIntegration），IPC 白名单四通道，openExternal 仅 https，菜单按平台差异（darwin appMenu 无 Quit），生命周期 darwin 不退出并监听 activate。"}, {"path": "src/preload.js", "action": "modify", "notes": "contextBridge 仅暴露 listNotes/saveNote/deleteNote/appInfo 四方法，module.exports 导出。"}, {"path": "tests/adaptation.test.js", "action": "create", "notes": "新增测试覆盖三平台路径与缺环境变量抛错、未知平台、路径穿越与大小限制、webPreferences/openExternal/IPC 白名单/preload/菜单/生命周期平台差异。"}]}
+
+===== FILE: src/paths.js (modify) =====
+"use strict";
+// Cross-platform path resolution for desknotes.
+// Supports win32 (%APPDATA%), darwin (~/Library/Application Support) and
+// linux (XDG base directory specification). Unknown platforms and missing
+// required environment variables raise an error instead of silently falling
+// back to a hardcoded Windows directory.
+const path = require("node:path");
+
+const DATA_DIR_NAME = { win32: "DeskNotes", darwin: "DeskNotes", linux: "desknotes" };
+
+// Resolve the platform-specific path joiner: Windows uses backslashes, the
+// POSIX platforms use forward slashes, regardless of the host running us.
+function joiner(platform) {
+  if (platform === "win32") {
+    return path.win32.join;
+  }
+  if (platform === "darwin" || platform === "linux") {
+    return path.posix.join;
+  }
+  throw new Error(`Unsupported platform: ${String(platform)}`);
+}
+
+// True when a value is a usable non-empty string.
+function nonEmpty(value) {
+  return typeof value === "string" && value.length > 0;
+}
+
+// The platform's home directory, or null when it cannot be determined.
+function homeOf(env) {
+  return nonEmpty(env && env.HOME) ? env.HOME : null;
+}
+
+// Per-platform data directory root (without the app folder).
+function resolveDataRoot(platform, env, app) {
+  if (platform === "win32") {
+    const appData = nonEmpty(env && env.APPDATA)
+      ? env.APPDATA
+      : (app && nonEmpty(app.appData) ? app.appData : null);
+    if (!appData) {
+      throw new Error("Cannot resolve data directory: APPDATA (or app.appData) is not set");
+    }
+    return appData;
+  }
+  const home = homeOf(env);
+  if (platform === "darwin") {
+    if (!home) {
+      throw new Error("Cannot resolve data directory: HOME is not set");
+    }
+    return home;
+  }
+  if (platform === "linux") {
+    if (nonEmpty(env && env.XDG_DATA_HOME)) {
+      return env.XDG_DATA_HOME;
+    }
+    if (home) {
+      return joiner(platform)(home, ".local", "share");
+    }
+    throw new Error("Cannot resolve data directory: neither XDG_DATA_HOME nor HOME is set");
+  }
+  throw new Error(`Unsupported platform: ${String(platform)}`);
+}
+
+// Platform-specific XDG config root for linux; throws when unavailable.
+function resolveLinuxConfigRoot(env) {
+  if (nonEmpty(env && env.XDG_CONFIG_HOME)) {
+    return env.XDG_CONFIG_HOME;
+  }
+  const home = homeOf(env);
+  if (home) {
+    return path.posix.join(home, ".config");
+  }
+  throw new Error("Cannot resolve config directory: neither XDG_CONFIG_HOME nor HOME is set");
+}
+
+// Data directory for notes and logs, e.g. %APPDATA%\DeskNotes on Windows.
+function resolveDataDir(platform, env, app) {
+  const join = joiner(platform);
+  return join(resolveDataRoot(platform, env, app), DATA_DIR_NAME[platform]);
+}
+
+// Log file location: <data dir>/logs/desknotes.log
+function resolveLogFile(platform, env, app) {
+  return joiner(platform)(resolveDataDir(platform, env, app), "logs", "desknotes.log");
+}
+
+// Config file: <data dir>/config.json on Windows/macOS, XDG on Linux.
+function resolveConfigFile(platform, env, app) {
+  const join = joiner(platform);
+  if (platform === "linux") {
+    return join(resolveLinuxConfigRoot(env), DATA_DIR_NAME.linux, "config.json");
+  }
+  // joiner() already rejects unknown platforms.
+  return join(resolveDataDir(platform, env, app), "config.json");
+}
+
+module.exports = { resolveDataDir, resolveLogFile, resolveConfigFile };
+
+===== FILE: src/store.js (modify) =====
+"use strict";
+// JSON-file note storage for desknotes with input validation and atomic writes.
+const fs = require("node:fs");
+const path = require("node:path");
+
+// Valid note ids must match this pattern to prevent path traversal.
+const ID_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
+const MAX_TITLE_LENGTH = 200;
+const MAX_CONTENT_LENGTH = 20000;
+
+function validateId(id) {
+  if (typeof id !== "string" || !ID_PATTERN.test(id)) {
+    throw new Error(`Invalid note id: ${JSON.stringify(id)}`);
+  }
+  return id;
+}
+
+class NotesStore {
+  constructor(dir) {
+    if (typeof dir !== "string" || dir.length === 0) {
+      throw new Error("NotesStore requires a directory");
+    }
+    this.dir = dir;
+    this.indexFile = path.join(dir, "notes.json");
+  }
+
+  loadIndex() {
+    try {
+      const raw = fs.readFileSync(this.indexFile, "utf8");
+      const data = JSON.parse(raw);
+      return Array.isArray(data) ? data.filter((id) => typeof id === "string") : [];
+    } catch (err) {
+      return [];
+    }
+  }
+
+  // Atomic write: write to a temp file in the same directory, then rename.
+  writeFileAtomic(filePath, data) {
+    const tmpPath = path.join(
+      path.dirname(filePath),
+      `.${path.basename(filePath)}.${process.pid}.${Date.now()}.tmp`
+    );
+    fs.writeFileSync(tmpPath, data, "utf8");
+    try {
+      fs.renameSync(tmpPath, filePath);
+    } catch (err) {
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch (cleanupErr) {
+        // Ignore cleanup failures.
+      }
+      throw err;
+    }
+  }
+
+  saveIndex(ids) {
+    fs.mkdirSync(this.dir, { recursive: true });
+    this.writeFileAtomic(this.indexFile, JSON.stringify(ids));
+  }
+
+  notePath(id) {
+    validateId(id);
+    return path.join(this.dir, id + ".json");
+  }
+
+  list() {
+    return this.loadIndex()
+      .slice()
+      .sort()
+      .map((id) => this.read(id));
+  }
+
+  read(id) {
+    validateId(id);
+    const raw = fs.readFileSync(this.notePath(id), "utf8");
+    return JSON.parse(raw);
+  }
+
+  save(note) {
+    if (note === null || typeof note !== "object" || Array.isArray(note)) {
+      throw new Error("note must be an object");
+    }
+    validateId(note.id);
+    if (typeof note.title !== "string" || note.title.length > MAX_TITLE_LENGTH) {
+      throw new Error("note.title must be a string of length <= 200");
+    }
+    if (typeof note.content !== "string" || note.content.length > MAX_CONTENT_LENGTH) {
+      throw new Error("note.content must be a string of length <= 20000");
+    }
+    const normalized = { id: note.id, title: note.title, content: note.content };
+    fs.mkdirSync(this.dir, { recursive: true });
+    this.writeFileAtomic(this.notePath(note.id), JSON.stringify(normalized));
+    const ids = this.loadIndex();
+    if (!ids.includes(note.id)) {
+      ids.push(note.id);
+      this.saveIndex(ids);
+    }
+    return normalized;
+  }
+
+  remove(id) {
+    validateId(id);
+    const filePath = this.notePath(id);
+    const existed = fs.existsSync(filePath);
+    fs.rmSync(filePath, { force: true });
+    const ids = this.loadIndex();
+    if (ids.includes(id)) {
+      this.saveIndex(ids.filter((item) => item !== id));
+    }
+    return existed;
+  }
+}
+
+module.exports = { NotesStore };
+
+===== FILE: src/main.js (modify) =====
+"use strict";
+// Main-process wiring for desknotes.
+const { resolveDataDir } = require("./paths");
+
+// Default window size used across all platforms.
+const DEFAULT_WIDTH = 1024;
+const DEFAULT_HEIGHT = 720;
+
+// IPC channels that the renderer is allowed to invoke (whitelist).
+const ALLOWED_CHANNELS = ["notes:list", "notes:save", "notes:delete", "app:info"];
+
+function createWindow(Electron, options = {}) {
+  const { BrowserWindow } = Electron;
+  // Secure webPreferences: no Node access in the renderer, isolated world,
+  // sandboxed renderer, and webSecurity stays enabled (never disabled).
+  const win = new BrowserWindow({
+    width: options.width || DEFAULT_WIDTH,
+    height: options.height || DEFAULT_HEIGHT,
+    webPreferences: {
+      preload: options.preloadPath,
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      webSecurity: true,
+    },
+  });
+  if (options.loadFile) {
+    const fs = require("node:fs");
+    const path = require("node:path");
+    if (fs.existsSync(path.join(options.loadDir || "", options.loadFile))) {
+      win.loadFile(path.join(options.loadDir || "", options.loadFile));
+    }
+  }
+  return win;
+}
+
+// Register only the whitelisted IPC channels; arbitrary file reads are gone.
+function registerIpc(ipcMain, store, options = {}) {
+  ipcMain.handle("notes:list", async () => store.list());
+  ipcMain.handle("notes:save", async (event, payload) => store.save(payload));
+  ipcMain.handle("notes:delete", async (event, id) => store.remove(id));
+  ipcMain.handle("app:info", async () => ({
+    name: "DeskNotes",
+    platform: options.platform || process.platform,
+  }));
+  return ALLOWED_CHANNELS.slice();
+}
+
+// Only https: URLs may be handed to the OS shell; everything else throws.
+function openExternal(shell, url) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error(`Invalid URL: ${url}`);
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error(`Blocked non-https URL: ${url}`);
+  }
+  return shell.openExternal(url);
+}
+
+function buildMenu(platform, options = {}) {
+  const send = options.send || (() => {});
+  const newNote = { label: "New Note", accelerator: "CommandOrControl+N", click: () => send("new") };
+  const save = { label: "Save", accelerator: "CommandOrControl+S", click: () => send("save") };
+  const fileSubmenu = [newNote, save];
+
+  if (platform === "darwin") {
+    // macOS keeps the app menu and omits Quit from File (Cmd+Q lives in appMenu).
+    return [
+      { role: "appMenu" },
+      { label: "File", submenu: fileSubmenu },
+    ];
+  }
+
+  // win32 / linux: no leading appMenu, File includes Quit.
+  return [
+    { label: "File", submenu: [...fileSubmenu, { label: "Quit", role: "quit" }] },
+  ];
+}
+
+function setupAppLifecycle(app, createMainWindow, options = {}) {
+  const platform = options.platform || process.platform;
+  app.on("window-all-closed", () => {
+    // macOS convention: stay alive until Cmd+Q even with no windows.
+    if (platform !== "darwin") {
+      app.quit();
+    }
+  });
+  if (typeof app.on === "function") {
+    app.on("activate", () => {
+      if (typeof createMainWindow === "function") {
+        createMainWindow();
+      }
+    });
+  }
+  return app;
+}
+
+module.exports = {
+  createWindow,
+  registerIpc,
+  openExternal,
+  buildMenu,
+  setupAppLifecycle,
+  resolveDataDir,
+};
+
+===== FILE: src/preload.js (modify) =====
+"use strict";
+// Preload bridge. Narrow API: only four whitelisted IPC methods are exposed to the renderer.
+const electron = require("electron");
+
+// Safe, explicit API surface for the renderer (no generic invoke, no require).
+const api = {
+  // List all notes (invokes notes:list in the main process).
+  listNotes: () => electron.ipcRenderer.invoke("notes:list"),
+  // Save a single note (invokes notes:save in the main process).
+  saveNote: (note) => electron.ipcRenderer.invoke("notes:save", note),
+  // Delete a note by id (invokes notes:delete in the main process).
+  deleteNote: (id) => electron.ipcRenderer.invoke("notes:delete", id),
+  // Fetch app name/platform info (invokes app:info in the main process).
+  appInfo: () => electron.ipcRenderer.invoke("app:info"),
+};
+
+// Expose the narrow API to the renderer world.
+electron.contextBridge.exposeInMainWorld("desknotes", api);
+
+// Export for tests.
+module.exports = api;
+
+===== FILE: tests/adaptation.test.js (create) =====
+"use strict";
+/**
+ * tests/adaptation.test.js
+ *
+ * 覆盖 desknotes 桌面端核心的跨平台适配与安全默认值：
+ *   1. win32 / darwin / linux 三平台路径解析，含 XDG 目录、缺环境变量与未知平台抛错；
+ *   2. 存储的路径穿越、id / 字段长度校验、排序、布尔 remove 与原子写；
+ *   3. 窗口 webPreferences 加固、外链仅 https、IPC 通道白名单、preload 窄接口、
+ *      菜单与生命周期的平台差异。
+ *
+ * 仅使用 Node 内置模块（node:test / node:assert），不联网、不安装依赖。
+ */
+
+const test = require("node:test");
+const assert = require("node:assert");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const Module = require("node:module");
+
+/* ------------------------------------------------------------------ */
+/* Electron 测试桩：拦截 require("electron")，使 src/main.js 与        */
+/* src/preload.js 可以在无 Electron 运行时的环境中加载与被断言。      */
+/* ------------------------------------------------------------------ */
+
+function createElectronStub() {
+  const state = {
+    windows: [],
+    exposed: null,
+    invoked: [],
+    menus: [],
+    applicationMenu: null,
+  };
+
+  class BrowserWindow {
+    constructor(options) {
+      this.options = options || {};
+      this.loadedTarget = null;
+      state.windows.push(this);
+    }
+    loadFile(file) {
+      this.loadedTarget = file;
+      return Promise.resolve();
+    }
+    loadURL(url) {
+      this.loadedTarget = url;
+      return Promise.resolve();
+    }
+    on() {}
+    once() {}
+    show() {}
+    close() {}
+    destroy() {}
+  }
+
+  const Menu = {
+    buildFromTemplate(template) {
+      const menu = { template: template };
+      state.menus.push(menu);
+      return menu;
+    },
+    setApplicationMenu(menu) {
+      state.applicationMenu = menu;
+    },
+  };
+
+  const stub = {
+    BrowserWindow: BrowserWindow,
+    Menu: Menu,
+    app: {
+      on() {},
+      once() {},
+      quit() {},
+      getPath() { return ""; },
+      getName() { return "DeskNotes"; },
+      whenReady() { return Promise.resolve(); },
+    },
+    ipcMain: {
+      handle() {},
+      on() {},
+      removeHandler() {},
+    },
+    shell: {
+      openExternal() { return Promise.resolve(); },
+    },
+    dialog: {},
+    contextBridge: {
+      exposeInMainWorld(name, api) {
+        state.exposed = { name: name, api: api };
+      },
+    },
+    ipcRenderer: {
+      invoke(channel) {
+        const args = Array.prototype.slice.call(arguments, 1);
+        state.invoked.push({ channel: channel, args: args });
+        return Promise.resolve(null);
+      },
+    },
+    _state: state,
+  };
+
+  return stub;
+}
+
+const electronStub = createElectronStub();
+
+// 拦截 "electron" 模块解析；保持安装直到本测试文件结束，
+// 以兼容在函数内部延迟 require("electron") 的实现。
+const originalLoad = Module._load;
+Module._load = function (request, parent, isMain) {
+  if (request === "electron") {
+    return electronStub;
+  }
+  return originalLoad.apply(this, arguments);
+};
+
+const paths = require("../src/paths");
+const main = require("../src/main");
+const preloadModule = require("../src/preload");
+const StoreModule = require("../src/store");
+
+const resolveDataDir = paths.resolveDataDir;
+const resolveLogFile = paths.resolveLogFile;
+const resolveConfigFile = paths.resolveConfigFile;
+
+/* ------------------------------------------------------------------ */
+/* 工具函数                                                            */
+/* ------------------------------------------------------------------ */
+
+/** 构造临时目录，测试结束后自行清理。 */
+function tempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix || "desknotes-test-"));
+}
+
+/** 兼容 class / 工厂函数两种 store 导出形式。 */
+function createStore(dir) {
+  const Factory = typeof StoreModule === "function"
+    ? StoreModule
+    : (StoreModule.Store || StoreModule.createStore || StoreModule.NotesStore);
+  assert.ok(typeof Factory === "function", "src/store.js 应导出 store 构造器或工厂");
+  try {
+    return new Factory(dir);
+  } catch (err) {
+    return Factory(dir);
+  }
+}
+
+/** 从 buildMenu 的返回值中取出菜单模板（兼容裸数组 / Menu 对象）。 */
+function menuTemplate(result) {
+  if (Array.isArray(result)) {
+    return result;
+  }
+  if (result && Array.isArray(result.template)) {
+    return result.template;
+  }
+  if (result && Array.isArray(result.items)) {
+    return result.items;
+  }
+  const state = electronStub._state;
+  const lastMenu = state.menus[state.menus.length - 1];
+  if (lastMenu && Array.isArray(lastMenu.template)) {
+    return lastMenu.template;
+  }
+  if (state.applicationMenu && Array.isArray(state.applicationMenu.template)) {
+    return state.applicationMenu.template;
+  }
+  return null;
+}
+
+/** 构建菜单并取出模板。 */
+function buildTemplate(platform, options) {
+  const tpl = menuTemplate(main.buildMenu(platform, options));
+  assert.ok(Array.isArray(tpl), "buildMenu 应返回菜单模板");
+  return tpl;
+}
+
+/** 在模板中定位 File 菜单。 */
+function findFileMenu(tpl) {
+  const file = tpl.find(function (item) {
+    return item && typeof item.label === "string" && /file/i.test(item.label);
+  });
+  assert.ok(file, "菜单模板应包含 File 菜单");
+  assert.ok(Array.isArray(file.submenu), "File 菜单应包含子菜单");
+  return file;
+}
+
+/** 记录 send 调用的假回调。 */
+function sendRecorder() {
+  const sent = [];
+  return {
+    sent: sent,
+    send: function (message) { sent.push(message); },
+  };
+}
+
+/** 构造只记录通道注册的假 ipcMain。 */
+function fakeIpcMain() {
+  const channels = new Map();
+  return {
+    channels: channels,
+    handle: function (channel, handler) { channels.set(channel, handler); },
+    on: function (channel, handler) { channels.set(channel, handler); },
+    removeHandler: function (channel) { channels.delete(channel); },
+  };
+}
+
+/** 构造只记录 quit 次数的假 app。 */
+function fakeApp() {
+  const handlers = {};
+  const state = { quitCount: 0 };
+  return {
+    state: state,
+    handlers: handlers,
+    on: function (event, handler) { handlers[event] = handler; },
+    once: function (event, handler) { handlers[event] = handler; },
+    quit: function () { state.quitCount += 1; },
+  };
+}
+
+/** 兼容同步抛错与返回 rejected Promise 两种拒绝形式。 */
+async function assertRejects(action, message) {
+  let rejected = false;
+  try {
+    const result = action();
+    if (result && typeof result.then === "function") {
+      await result;
+    }
+  } catch (err) {
+    rejected = true;
+  }
+  assert.ok(rejected, message);
+}
+
+/* ================================================================== */
+/* 1. 跨平台路径                                                       */
+/* ================================================================== */
+
+test("paths: win32 使用 APPDATA 与反斜杠路径", function () {
+  const dir = resolveDataDir("win32", { APPDATA: "C:\\Users\\amy\\AppData\\Roaming" }, {});
+  assert.strictEqual(dir, "C:\\Users\\amy\\AppData\\Roaming\\DeskNotes");
+});
+
+test("paths: win32 归一化为反斜杠分隔符", function () {
+  const dir = resolveDataDir("win32", { APPDATA: "C:/Users/amy/AppData/Roaming" }, {});
+  assert.strictEqual(dir, "C:\\Users\\amy\\AppData\\Roaming\\DeskNotes");
+});
+
+test("paths: win32 缺 APPDATA 时回退到 app.appData", function () {
+  const dir = resolveDataDir("win32", {}, { appData: "D:\\Roaming" });
+  assert.strictEqual(dir, "D:\\Roaming\\DeskNotes");
+});
+
+test("paths: win32 缺 APPDATA 与 app.appData 时抛错", function () {
+  assert.throws(function () { resolveDataDir("win32", {}, {}); });
+  assert.throws(function () { resolveDataDir("win32", {}, undefined); });
+});
+
+test("paths: darwin 使用 ~/Library/Application Support", function () {
+  const dir = resolveDataDir("darwin", { HOME: "/Users/amy" }, {});
+  assert.strictEqual(dir, "/Users/amy/Library/Application Support/DeskNotes");
+  assert.throws(function () { resolveDataDir("darwin", {}, {}); });
+});
+
+test("paths: linux 优先 XDG_DATA_HOME", function () {
+  const dir = resolveDataDir("linux", {
+    XDG_DATA_HOME: "/home/amy/.local/share",
+    HOME: "/home/amy",
+  }, {});
+  assert.strictEqual(dir, "/home/amy/.local/share/desknotes");
+});
+
+test("paths: linux 回退 HOME/.local/share", function () {
+  const dir = resolveDataDir("linux", { HOME: "/home/amy" }, {});
+  assert.strictEqual(dir, "/home/amy/.local/share/desknotes");
+});
+
+test("paths: linux 缺 HOME 与 XDG_DATA_HOME 时抛错", function () {
+  assert.throws(function () { resolveDataDir("linux", {}, {}); });
+});
+
+test("paths: 未知平台名抛错", function () {
+  assert.throws(function () { resolveDataDir("freebsd", { HOME: "/home/amy" }, {}); });
+  assert.throws(function () { resolveLogFile("freebsd", { HOME: "/home/amy" }, {}); });
+  assert.throws(function () { resolveConfigFile("freebsd", { HOME: "/home/amy" }, {}); });
+});
+
+test("paths: 日志文件位于数据目录 logs/desknotes.log", function () {
+  assert.strictEqual(
+    resolveLogFile("win32", { APPDATA: "C:\\Users\\amy\\AppData\\Roaming" }, {}),
+    "C:\\Users\\amy\\AppData\\Roaming\\DeskNotes\\logs\\desknotes.log"
+  );
+  assert.strictEqual(
+    resolveLogFile("darwin", { HOME: "/Users/amy" }, {}),
+    "/Users/amy/Library/Application Support/DeskNotes/logs/desknotes.log"
+  );
+  assert.strictEqual(
+    resolveLogFile("linux", { HOME: "/home/amy" }, {}),
+    "/home/amy/.local/share/desknotes/logs/desknotes.log"
+  );
+});
+
+test("paths: win32 / darwin 配置文件位于数据目录", function () {
+  assert.strictEqual(
+    resolveConfigFile("win32", { APPDATA: "C:\\Users\\amy\\AppData\\Roaming" }, {}),
+    "C:\\Users\\amy\\AppData\\Roaming\\DeskNotes\\config.json"
+  );
+  assert.strictEqual(
+    resolveConfigFile("darwin", { HOME: "/Users/amy" }, {}),
+    "/Users/amy/Library/Application Support/DeskNotes/config.json"
+  );
+});
+
+test("paths: linux 配置文件使用 XDG_CONFIG_HOME", function () {
+  assert.strictEqual(
+    resolveConfigFile("linux", { XDG_CONFIG_HOME: "/home/amy/.config", HOME: "/home/amy" }, {}),
+    "/home/amy/.config/desknotes/config.json"
+  );
+  assert.strictEqual(
+    resolveConfigFile("linux", { HOME: "/home/amy" }, {}),
+    "/home/amy/.config/desknotes/config.json"
+  );
+});
+
+test("paths: linux 缺配置环境变量时抛错", function () {
+  assert.throws(function () { resolveConfigFile("linux", {}, {}); });
+});
+
+/* ================================================================== */
+/* 2. 存储加固                                                         */
+/* ================================================================== */
+
+test("store: save/read/remove 校验 id，路径穿越被拒绝", function () {
+  const root = tempDir("desknotes-store-");
+  const dir = path.join(root, "data");
+  const store = createStore(dir);
+
+  const badIds = ["../evil", "..", "a/b", "a\\b", "a b", "note.id", "", "a".repeat(33), "笔记"];
+  badIds.forEach(function (id) {
+    assert.throws(function () { store.save({ id: id, title: "t", content: "c" }); },
+      "save 应拒绝非法 id: " + JSON.stringify(id));
+    assert.throws(function () { store.read(id); },
+      "read 应拒绝非法 id: " + JSON.stringify(id));
+    assert.throws(function () { store.remove(id); },
+      "remove 应拒绝非法 id: " + JSON.stringify(id));
+  });
+
+  // 目录之外不得出现任何被创建/删除的文件。
+  const entries = fs.existsSync(root) ? fs.readdirSync(root) : [];
+  entries.forEach(function (entry) {
+    assert.ok(entry === "data", "目录外不应产生条目: " + entry);
+  });
+  assert.ok(!fs.existsSync(path.join(root, "evil")), "穿越 id 不应写出目录");
+});
+
+test("store: 合法 id 可保存与读取", function () {
+  const dir = tempDir("desknotes-store-");
+  const store = createStore(dir);
+
+  const saved = store.save({ id: "Note-1_2", title: "标题", content: "正文" });
+  assert.deepStrictEqual(saved, { id: "Note-1_2", title: "标题", content: "正文" });
+
+  const loaded = store.read("Note-1_2");
+  assert.ok(loaded, "保存后应可读取");
+  assert.strictEqual(loaded.id, "Note-1_2");
+  assert.strictEqual(loaded.title, "标题");
+});
+
+test("store: save 校验字段类型与长度上限", function () {
+  const dir = tempDir("desknotes-store-");
+  const store = createStore(dir);
+
+  assert.throws(function () { store.save(null); });
+  assert.throws(function () { store.save(undefined); });
+  assert.throws(function () { store.save("note"); });
+  assert.throws(function () { store.save([]); });
+  assert.throws(function () { store.save({ title: "t", content: "c" }); });
+  assert.throws(function () { store.save({ id: "n1" }); });
+  assert.throws(function () { store.save({ id: "n1", title: "t" }); });
+  assert.throws(function () { store.save({ id: "n1", title: 1, content: "c" }); });
+  assert.throws(function () { store.save({ id: "n1", title: "t", content: null }); });
+  assert.throws(function () { store.save({ id: "n1", title: "x".repeat(201), content: "c" }); });
+  assert.throws(function () { store.save({ id: "n1", title: "t", content: "x".repeat(20001) }); });
+
+  assert.doesNotThrow(function () {
+    store.save({ id: "n1", title: "x".repeat(200), content: "y".repeat(20000) });
+  });
+});
+
+test("store: save 返回仅含 id/title/content 的规范化对象", function () {
+  const dir = tempDir("desknotes-store-");
+  const store = createStore(dir);
+  const saved = store.save({ id: "n1", title: "t", content: "c", extra: "drop", tags: ["x"] });
+  assert.deepStrictEqual(Object.keys(saved).sort(), ["content", "id", "title"]);
+  assert.deepStrictEqual(saved, { id: "n1", title: "t", content: "c" });
+});
+
+test("store: list 按
